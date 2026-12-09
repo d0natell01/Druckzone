@@ -1,1 +1,2 @@
-*.cmd text eol=crlf
+# CRLF unveraendert speichern, damit auch der Direkt-Download unter Windows laeuft
+*.cmd -text
