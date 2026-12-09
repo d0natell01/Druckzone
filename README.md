@@ -2,6 +2,10 @@
 
 🇩🇪 [Deutsch](#deutsch) · 🇬🇧 [English](#english)
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="Druckzone" width="343">
+</p>
+
 ---
 
 ## Deutsch
