@@ -9,17 +9,65 @@ exit /b
 
 # ---------------------------------------------------------------
 # Druckzone: Dateien oder Ordner auf das Feld ziehen. Alle Dateien
-# erscheinen in der Liste und werden nacheinander auf dem
-# Windows-Standarddrucker gedruckt. Waehrend des Druckens koennen
-# jederzeit weitere Dateien hinzugefuegt werden.
+# erscheinen in der Liste und werden nacheinander gedruckt. Waehrend
+# des Druckens koennen jederzeit weitere Dateien hinzugefuegt werden.
+#
+# Es kann mehrere Felder geben, jedes mit eigenem Drucker. Jedes Feld
+# laeuft als eigener Prozess; seine Einstellungen (Drucker, Position)
+# liegen in %APPDATA%\Druckzone\zone-<Nr>.json.
 # ---------------------------------------------------------------
 
-# Nur eine Instanz zulassen (z.B. Autostart + Doppelklick)
+$cfgDir = Join-Path $env:APPDATA 'Druckzone'
+if (-not (Test-Path -LiteralPath $cfgDir)) { [void](New-Item -ItemType Directory -Path $cfgDir -Force) }
+
+# Nummern aller eingerichteten Felder (zone-1.json, zone-2.json, ...)
+function Get-ZoneIds {
+    $ids = @()
+    foreach ($f in @(Get-ChildItem -LiteralPath $cfgDir -Filter 'zone-*.json' -File -ErrorAction SilentlyContinue)) {
+        if ($f.BaseName -match '^zone-(\d+)$') { $ids += [int]$Matches[1] }
+    }
+    @($ids | Sort-Object)
+}
+
+# Ein Feld als eigenen (unsichtbaren) PowerShell-Prozess starten
+function Start-Zone($id) {
+    if (-not $env:DZBOOT) { return }
+    $old = $env:DZ_ID
+    $env:DZ_ID = "$id"
+    try {
+        Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command Invoke-Expression $env:DZBOOT'
+    }
+    finally { $env:DZ_ID = $old }
+}
+
+# Start per Doppelklick/Autostart: alle Felder starten. Start mit DZ_ID: genau dieses Feld.
+$dzId = 1
+if ($env:DZ_ID) { $dzId = [int]$env:DZ_ID }
+else {
+    $dzAll = @(Get-ZoneIds)
+    if ($dzAll.Count -eq 0) { $dzAll = @(1) }
+    foreach ($dzOther in @($dzAll | Select-Object -Skip 1)) { Start-Zone $dzOther }
+    $dzId = $dzAll[0]
+}
+
+# Jedes Feld nur einmal zulassen (z.B. Autostart + Doppelklick)
 $dzCreated = $false
-$dzMutex = New-Object System.Threading.Mutex($true, 'Druckzone_Instanz', [ref]$dzCreated)
+$dzMutex = New-Object System.Threading.Mutex($true, "Druckzone_Instanz_$dzId", [ref]$dzCreated)
 if (-not $dzCreated) { return }
 
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing
+$cfgFile = Join-Path $cfgDir "zone-$dzId.json"
+$cfg = @{ Printer = ''; Left = $null; Top = $null }
+try {
+    if (Test-Path -LiteralPath $cfgFile) {
+        $dzJson = Get-Content -Raw -LiteralPath $cfgFile | ConvertFrom-Json
+        if ($dzJson.Printer) { $cfg.Printer = [string]$dzJson.Printer }
+        if ($null -ne $dzJson.Left) { $cfg.Left = [double]$dzJson.Left }
+        if ($null -ne $dzJson.Top)  { $cfg.Top  = [double]$dzJson.Top }
+    }
+}
+catch { }
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Windows.Forms
 
 Add-Type -TypeDefinition @'
 using System;
@@ -32,6 +80,8 @@ public static class DZNative {
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int k);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern int SetCurrentProcessExplicitAppUserModelID(string id);
     public static bool CursorInside(IntPtr h) {
         POINT p; RECT r;
         if (!GetCursorPos(out p) || !GetWindowRect(h, out r)) return false;
@@ -51,9 +101,9 @@ $ImageExt    = @('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff')
 
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        Title="Druckzone" Width="330" Height="420"
+        Title="Druckzone" Width="330" Height="440"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
-        Topmost="True" ShowInTaskbar="True" AllowDrop="True" ResizeMode="NoResize"
+        Topmost="True" ShowInTaskbar="False" AllowDrop="True" ResizeMode="NoResize"
         FontFamily="Consolas">
   <Window.Resources>
     <Style TargetType="Button">
@@ -93,18 +143,24 @@ $ImageExt    = @('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff')
         <Button Name="BtnClear" DockPanel.Dock="Right" Content="leeren" ToolTip="Fehler-Eintraege entfernen"/>
         <Button Name="BtnAuto" DockPanel.Dock="Right" Content="autostart: aus"
                 ToolTip="Druckzone beim Windows-Start automatisch oeffnen (klicken zum Umschalten)"/>
-        <TextBlock Text="DRUCKZONE" Foreground="#3DDC84" FontSize="12" FontWeight="Bold"
+        <Button Name="BtnAdd" DockPanel.Dock="Right" Content="+ feld"
+                ToolTip="Weiteres Feld hinzufuegen, z.B. fuer einen anderen Drucker"/>
+        <TextBlock Name="TxtTitle" Text="DRUCKZONE" Foreground="#3DDC84" FontSize="12" FontWeight="Bold"
                    VerticalAlignment="Center"/>
       </DockPanel>
 
-      <StackPanel Grid.Row="1" Margin="0,10,0,0">
+      <StackPanel Grid.Row="1" Margin="0,8,0,0">
+        <Button Name="BtnPrinter" HorizontalAlignment="Left" Margin="-5,0,0,4" FontSize="12"
+                Foreground="#3DDC84" Content="DRUCKER: -" ToolTip="Klicken, um den Drucker dieses Feldes zu waehlen"/>
         <TextBlock Name="TxtMain" Text="STATUS: BEREIT" Foreground="#E3EAE6" FontSize="14" FontWeight="Bold"/>
         <TextBlock Name="TxtSub" Text="" Foreground="#6F8478" FontSize="11" Margin="0,2,0,0"
                    TextTrimming="CharacterEllipsis"/>
+        <TextBlock Name="TxtWarn" Text="" Foreground="#F0B040" FontSize="11" FontWeight="Bold" Margin="0,4,0,0"
+                   TextWrapping="Wrap" Visibility="Collapsed"/>
       </StackPanel>
 
       <StackPanel Grid.Row="2" Margin="0,12,0,0">
-        <TextBlock Text="AKTUELLES DOKUMENT" Foreground="#6F8478" FontSize="10"/>
+        <TextBlock Name="TxtCurLabel" Text="AKTUELLES DOKUMENT" Foreground="#6F8478" FontSize="10"/>
         <TextBlock Name="TxtCur" Text="-" Foreground="#3DDC84" FontSize="13" FontWeight="Bold"
                    Margin="0,3,0,0" TextWrapping="Wrap" MaxHeight="34" TextTrimming="CharacterEllipsis"/>
       </StackPanel>
@@ -123,8 +179,12 @@ $ImageExt    = @('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff')
         </Grid>
       </Border>
 
-      <TextBlock Grid.Row="5" Text="Strg halten = Feld mit der Maus bedienen" Foreground="#4C5C54"
-                 FontSize="10" Margin="0,8,0,0" HorizontalAlignment="Center"/>
+      <StackPanel Grid.Row="5" Margin="0,8,0,0">
+        <TextBlock Name="TxtPdf" Text="" Foreground="#4C5C54" FontSize="10" HorizontalAlignment="Center"
+                   TextTrimming="CharacterEllipsis"/>
+        <TextBlock Text="Strg halten = Feld mit der Maus bedienen" Foreground="#4C5C54"
+                   FontSize="10" Margin="0,2,0,0" HorizontalAlignment="Center"/>
+      </StackPanel>
     </Grid>
   </Border>
 </Window>
@@ -136,28 +196,38 @@ $txtMain  = $win.FindName('TxtMain')
 $txtSub   = $win.FindName('TxtSub')
 $txtHint  = $win.FindName('TxtHint')
 $txtCur   = $win.FindName('TxtCur')
+$txtCurLabel = $win.FindName('TxtCurLabel')
+$txtWarn  = $win.FindName('TxtWarn')
+$txtPdf   = $win.FindName('TxtPdf')
 $list     = $win.FindName('List')
 $bar      = $win.FindName('Bar')
 $btnClose = $win.FindName('BtnClose')
 $btnClear = $win.FindName('BtnClear')
 $btnAuto  = $win.FindName('BtnAuto')
+$btnAdd   = $win.FindName('BtnAdd')
+$btnPrinter = $win.FindName('BtnPrinter')
+$txtTitle = $win.FindName('TxtTitle')
+if ($dzId -gt 1) { $txtTitle.Text = "DRUCKZONE $dzId" }
 
 # Jeder Eintrag: @{ Path; Name; State (wait|print|ok|err); Tb (TextBlock) }
 $items = New-Object System.Collections.ArrayList
-$st = @{ Cur = $null; Proc = $null; Started = $null; Known = @(); Printed = 0 }
+$st = @{ Cur = $null; Proc = $null; Started = $null; Known = @(); Printed = 0; Jobs = @(); LastActive = $null; Dirty = $false; Grace = 8; Sumatra = $false; Tick = 0; Printer = $null; PrinterMissing = $false; Removed = $false }
 
 $conv = New-Object Windows.Media.BrushConverter
 $brush = @{
     idle  = $conv.ConvertFromString('#2F4A3A')
     drop  = $conv.ConvertFromString('#3DDC84')
     wait  = $conv.ConvertFromString('#8FA398')
-    print = $conv.ConvertFromString('#FFFFFF')
+    print = $conv.ConvertFromString('#E3EAE6')
+    spool = $conv.ConvertFromString('#3DDC84')
     ok    = $conv.ConvertFromString('#3DDC84')
     err   = $conv.ConvertFromString('#E06C6C')
+    warn  = $conv.ConvertFromString('#F0B040')
 }
 $symbol = @{
-    wait  = '[ .. ]'
-    print = '[ >> ]'
+    wait  = '[ .. ]'   # wartet im Feld
+    print = '[ -> ]'   # wird an den Drucker gesendet
+    spool = '[ >> ]'   # liegt in der Windows-Druckwarteschlange / wird gedruckt
     ok    = '[ OK ]'
     err   = '[FAIL]'
 }
@@ -167,19 +237,153 @@ function Get-DefaultPrinter {
     catch { $null }
 }
 
-function Get-JobIds {
-    try { @(Get-CimInstance Win32_PrintJob -ErrorAction Stop | ForEach-Object { $_.Name }) }
+# SumatraPDF suchen: neben dieser Datei (auch portable "SumatraPDF-x.y-64.exe")
+# oder in den ueblichen Installationsordnern. Ohne SumatraPDF werden PDFs
+# ueber das zugeordnete Standardprogramm gedruckt.
+function Find-Sumatra {
+    $dirs = @()
+    if ($env:DRUCKZONE) { $dirs += [IO.Path]::GetDirectoryName($env:DRUCKZONE) }
+    if ($env:LOCALAPPDATA) { $dirs += (Join-Path $env:LOCALAPPDATA 'SumatraPDF') }
+    if ($env:ProgramFiles) { $dirs += (Join-Path $env:ProgramFiles 'SumatraPDF') }
+    if (${env:ProgramFiles(x86)}) { $dirs += (Join-Path ${env:ProgramFiles(x86)} 'SumatraPDF') }
+    foreach ($d in $dirs) {
+        try {
+            if (Test-Path -LiteralPath $d -PathType Container) {
+                $exe = Get-ChildItem -LiteralPath $d -Filter 'SumatraPDF*.exe' -File -ErrorAction Stop |
+                       Where-Object { $_.Name -notmatch 'install|uninstall' } |
+                       Sort-Object Name -Descending | Select-Object -First 1
+                if ($exe) { return $exe.FullName }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Update-PdfInfo {
+    if (Find-Sumatra) { $txtPdf.Text = 'PDF-Druck: SumatraPDF' }
+    else { $txtPdf.Text = 'PDF-Druck: Standardprogramm (SumatraPDF nicht gefunden)' }
+}
+
+# Warnungen des Standarddruckers, soweit der Treiber sie an Windows meldet.
+function Get-PrinterWarning {
+    if ($st.PrinterMissing) { return "Drucker '$($st.Printer)' nicht gefunden - Druck angehalten" }
+    if (-not $st.Printer) { return 'kein Drucker eingerichtet' }
+    try { $p = Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object { $_.Name -eq $st.Printer } | Select-Object -First 1 }
+    catch { return '' }
+    if (-not $p) { return '' }
+    $w = New-Object System.Collections.Generic.List[string]
+    $state = [int64]0
+    if ($p.PrinterState) { $state = [int64]$p.PrinterState }
+    $des = -1
+    if ($null -ne $p.DetectedErrorState) { $des = [int]$p.DetectedErrorState }
+
+    if ($p.WorkOffline -or ($state -band 0x80) -or $des -eq 9 -or $p.ExtendedPrinterStatus -eq 7) { $w.Add('Drucker offline') }
+    if (($state -band 0x10) -or $des -eq 4) { $w.Add('kein Papier') }
+    elseif ($des -eq 3) { $w.Add('wenig Papier') }
+    if (($state -band 0x40000) -or $des -eq 6) { $w.Add('Toner leer') }
+    elseif (($state -band 0x20000) -or $des -eq 5) { $w.Add('Toner fast leer') }
+    if (($state -band 0x8) -or $des -eq 8) { $w.Add('Papierstau') }
+    if (($state -band 0x400000) -or $des -eq 7) { $w.Add('Klappe offen') }
+    if ($state -band 0x1) { $w.Add('Drucker angehalten') }
+    if ($state -band 0x100000) { $w.Add('Eingriff am Drucker noetig') }
+    if ($w.Count -eq 0 -and ($state -band 0x2)) { $w.Add('Druckerfehler') }
+    return ($w -join ', ')
+}
+
+function Update-PrinterWarning {
+    $warn = Get-PrinterWarning
+    if ($warn) {
+        $txtWarn.Text = "WARNUNG: $warn"
+        $txtWarn.Visibility = 'Visible'
+        $box.BorderBrush = $brush.warn
+    }
+    else {
+        $txtWarn.Visibility = 'Collapsed'
+        if ([object]::ReferenceEquals($box.BorderBrush, $brush.warn)) { $box.BorderBrush = $brush.idle }
+    }
+}
+
+# Alle Auftraege der Windows-Druckwarteschlange (Name = "Drucker, Auftragsnummer")
+function Get-Jobs {
+    if (-not $st.Printer) { return @() }
+    $prefix = "$($st.Printer),"
+    try { @(Get-CimInstance Win32_PrintJob -ErrorAction Stop | Where-Object { ([string]$_.Name).StartsWith($prefix) }) }
     catch { @() }
+}
+
+function Get-JobIds {
+    @(Get-Jobs | ForEach-Object { $_.Name })
+}
+
+function Get-PrinterNames {
+    try { @(Get-CimInstance Win32_Printer -ErrorAction Stop | ForEach-Object { $_.Name } | Sort-Object) }
+    catch { @() }
+}
+
+# Legt fest, auf welchem Drucker dieses Feld druckt: der im Feld gewaehlte,
+# sonst der Windows-Standarddrucker.
+function Update-Printer {
+    $st.PrinterMissing = $false
+    if ($cfg.Printer) {
+        $st.Printer = $cfg.Printer
+        if (@(Get-PrinterNames) -notcontains $cfg.Printer) { $st.PrinterMissing = $true }
+        $btnPrinter.Content = "DRUCKER: $($cfg.Printer)"
+    }
+    else {
+        $st.Printer = Get-DefaultPrinter
+        if ($st.Printer) { $btnPrinter.Content = "DRUCKER: $($st.Printer) (Standard)" }
+        else { $btnPrinter.Content = 'DRUCKER: keiner' }
+    }
+}
+
+function Save-Config {
+    if ($st.Removed) { return }
+    try {
+        [pscustomobject]@{ Printer = $cfg.Printer; Left = $win.Left; Top = $win.Top } |
+            ConvertTo-Json | Set-Content -LiteralPath $cfgFile -Encoding UTF8
+    }
+    catch { }
+}
+
+function Set-ZonePrinter($name) {
+    $cfg.Printer = [string]$name
+    Save-Config
+    Update-Printer
+    Update-PrinterWarning
+    Update-Header
+}
+
+function Add-Zone {
+    try {
+        $ids = @(Get-ZoneIds)
+        $new = 2
+        if ($ids.Count -gt 0) { $new = ($ids | Measure-Object -Maximum).Maximum + 1 }
+        $left = $win.Left - $win.Width - 10
+        if ($left -lt [Windows.SystemParameters]::VirtualScreenLeft) { $left = $win.Left + $win.Width + 10 }
+        [pscustomobject]@{ Printer = ''; Left = $left; Top = $win.Top } |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $cfgDir "zone-$new.json") -Encoding UTF8
+        Start-Zone $new
+    }
+    catch { }
+}
+
+function Remove-Zone {
+    if (@(Get-ZoneIds).Count -le 1) { return }
+    $st.Removed = $true
+    try { Remove-Item -LiteralPath $cfgFile -Force } catch { }
+    $win.Close()
 }
 
 function Set-State($entry, $state, $msg) {
     $entry.State = $state
     $tb = $entry.Tb
     $text = "$($symbol[$state]) $($entry.Name)"
-    if ($msg) { $text += "  -  $msg"; $tb.ToolTip = "$($entry.Path)`n$msg" }
+    if ($msg) { $text += "  -  $msg"; $tb.ToolTip = "$($entry.Path)`n$msg`nKlicken = erneut drucken" }
+    else { $tb.ToolTip = $entry.Path }
+    if ($state -eq 'err') { $tb.Cursor = [Windows.Input.Cursors]::Hand } else { $tb.Cursor = $null }
     $tb.Text = $text
     $tb.Foreground = $brush[$state]
-    if ($state -eq 'print') { $tb.FontWeight = 'Bold'; $tb.BringIntoView() } else { $tb.FontWeight = 'Normal' }
+    $tb.FontWeight = 'Normal'
 }
 
 function Add-Entry($path) {
@@ -188,13 +392,26 @@ function Add-Entry($path) {
     $tb.Margin = '0,2,0,2'
     $tb.TextTrimming = 'CharacterEllipsis'
     $tb.ToolTip = $path
-    $entry = @{ Path = $path; Name = [IO.Path]::GetFileName($path); State = 'wait'; Tb = $tb }
+    $entry = @{ Path = $path; Name = [IO.Path]::GetFileName($path); State = 'wait'; Tb = $tb; Job = $null }
     Set-State $entry 'wait' $null
+    # Klick auf einen Fehler-Eintrag: Druck erneut versuchen
+    $tb.Tag = $entry
+    $tb.Add_MouseLeftButtonDown({
+        param($s, $e)
+        $en = $s.Tag
+        if ($en -and $en.State -eq 'err') {
+            $en.Job = $null
+            Set-State $en 'wait' $null
+            Update-Header
+            $e.Handled = $true
+        }
+    })
     [void]$list.Children.Add($tb)
     [void]$items.Add($entry)
 }
 
-# Gedruckte Dokumente verschwinden aus der Liste, Fehler bleiben stehen.
+# Ein Dokument verschwindet erst aus der Liste, wenn sein Auftrag die
+# Windows-Druckwarteschlange verlassen hat. Fehler bleiben stehen.
 function Complete-Entry($entry) {
     $st.Printed++
     $list.Children.Remove($entry.Tb)
@@ -202,36 +419,82 @@ function Complete-Entry($entry) {
 }
 
 function Test-Idle {
-    (-not $st.Cur) -and (@($items | Where-Object { $_.State -eq 'wait' }).Count -eq 0)
+    (-not $st.Cur) -and (@($items | Where-Object { $_.State -eq 'wait' -or $_.State -eq 'spool' }).Count -eq 0)
 }
 
 function Update-Header {
     $waiting = @($items | Where-Object { $_.State -eq 'wait' }).Count
     $errors  = @($items | Where-Object { $_.State -eq 'err' }).Count
+    $spooled = @($items | Where-Object { $_.State -eq 'spool' })
     $total   = $st.Printed + $items.Count
     $done    = $st.Printed + $errors
 
     if ($items.Count -eq 0) { $txtHint.Visibility = 'Visible' } else { $txtHint.Visibility = 'Collapsed' }
 
-    if ($st.Cur) {
-        $txtMain.Text = "STATUS: DRUCKE $($done + 1)/$total"
-        $txtSub.Text  = "QUEUE: $waiting wartend"
-        $txtCur.Text  = $st.Cur.Name
+    # Welches Dokument druckt der Drucker gerade? Bevorzugt den Auftrag, den
+    # Windows als "wird gedruckt" meldet, sonst den aeltesten Auftrag.
+    $active = $null
+    $activeJob = $null
+    $pairs = @(foreach ($e in $spooled) {
+        $j = $st.Jobs | Where-Object { $_.Name -eq $e.Job } | Select-Object -First 1
+        if ($j) { [pscustomobject]@{ Entry = $e; Job = $j } }
+    })
+    if ($pairs.Count -gt 0) {
+        $pick = $pairs | Where-Object { ([string]$_.Job.JobStatus) -match 'Print|Druck' } |
+                Sort-Object { $_.Job.JobId } | Select-Object -First 1
+        if (-not $pick) { $pick = $pairs | Sort-Object { $_.Job.JobId } | Select-Object -First 1 }
+        $active = $pick.Entry
+        $activeJob = $pick.Job
+    }
+    foreach ($e in $spooled) {
+        if ([object]::ReferenceEquals($e, $active)) { $e.Tb.FontWeight = 'Bold'; $e.Tb.Foreground = $brush.print }
+        else { $e.Tb.FontWeight = 'Normal'; $e.Tb.Foreground = $brush.spool }
+    }
+    if ($active -and -not [object]::ReferenceEquals($st.LastActive, $active)) { $active.Tb.BringIntoView() }
+    $st.LastActive = $active
+
+    if ($active) {
+        $txtCurLabel.Text = 'AKTUELLES DOKUMENT - AM DRUCKER'
+        $txtCur.Text = $active.Name
+    }
+    elseif ($st.Cur) {
+        $txtCurLabel.Text = 'AKTUELLES DOKUMENT - WIRD GESENDET'
+        $txtCur.Text = $st.Cur.Name
+    }
+    else {
+        $txtCurLabel.Text = 'AKTUELLES DOKUMENT'
+        $txtCur.Text = '-'
+    }
+
+    if ($st.Cur -or $spooled.Count -gt 0) {
+        $txtMain.Text = "STATUS: DRUCKE $([Math]::Min($done + 1, $total))/$total"
+        $sub = "$waiting wartend, $($spooled.Count) am Drucker"
+        if ($activeJob) {
+            if ($activeJob.TotalPages -gt 0) { $sub += " - Seite $($activeJob.PagesPrinted)/$($activeJob.TotalPages)" }
+            $jobStatus = ([string]$activeJob.JobStatus).Trim()
+            if ($jobStatus) { $sub += " - $jobStatus" }
+        }
+        $txtSub.Text = $sub
     }
     elseif ($total -gt 0 -and $waiting -eq 0) {
         $txtMain.Text = "STATUS: FERTIG $($done - $errors)/$total"
         if ($errors -gt 0) { $txtSub.Text = "$errors FEHLER - Details: Maus auf Eintrag" }
         else { $txtSub.Text = 'QUEUE: leer' }
-        $txtCur.Text = '-'
     }
     else {
         $txtMain.Text = 'STATUS: BEREIT'
-        $p = Get-DefaultPrinter
-        if ($p) { $txtSub.Text = "PRINTER: $p" } else { $txtSub.Text = 'PRINTER: kein Standarddrucker!' }
-        $txtCur.Text = '-'
+        $txtSub.Text  = 'QUEUE: leer'
     }
 
     if ($total -gt 0) { $bar.Value = $done / $total } else { $bar.Value = 0 }
+
+    if ($tray) {
+        $tipPrinter = [string]$st.Printer
+        if ($tipPrinter.Length -gt 28) { $tipPrinter = $tipPrinter.Substring(0, 28) }
+        $tip = "$tipPrinter - " + ($txtMain.Text -replace '^STATUS: ', '')
+        if ($tip.Length -gt 60) { $tip = $tip.Substring(0, 60) }
+        if ($tray.Text -ne $tip) { $tray.Text = $tip }
+    }
 }
 
 function Print-Image($path) {
@@ -239,6 +502,7 @@ function Print-Image($path) {
     try {
         $doc = New-Object Drawing.Printing.PrintDocument
         $doc.DocumentName = [IO.Path]::GetFileName($path)
+        if ($st.Printer) { $doc.PrinterSettings.PrinterName = $st.Printer }
         $doc.PrintController = New-Object Drawing.Printing.StandardPrintController
         $doc.DefaultPageSettings.Landscape = ($img.Width -gt $img.Height)
         $doc.Add_PrintPage({
@@ -260,21 +524,54 @@ function Start-Next($entry) {
     $f   = $entry.Path
     $ext = [IO.Path]::GetExtension($f).ToLower()
     Set-State $entry 'print' $null
+    $txtCurLabel.Text = 'AKTUELLES DOKUMENT - WIRD GESENDET'
     $txtCur.Text = $entry.Name
     try { $win.Dispatcher.Invoke([Action]{ }, [Windows.Threading.DispatcherPriority]::Render) } catch { }
 
     try {
         if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw 'Datei nicht gefunden' }
+        if (-not $st.Printer) { throw 'kein Drucker eingerichtet' }
 
         if ($ImageExt -contains $ext) {
+            $before = Get-JobIds
             Print-Image $f
-            Complete-Entry $entry
+            $new = @(Get-JobIds | Where-Object { $before -notcontains $_ })
+            if ($new.Count -gt 0) { $entry.Job = $new[0]; Set-State $entry 'spool' $null }
+            else { Complete-Entry $entry }
             return
         }
 
+        $st.Grace = 8
+        $st.Sumatra = $false
+        if ($ext -eq '.pdf') {
+            $sumatra = Find-Sumatra
+            if ($sumatra) {
+                $psi = New-Object System.Diagnostics.ProcessStartInfo $sumatra
+                $psi.Arguments = "-print-to `"$($st.Printer)`" -silent `"$f`""
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $st.Known   = Get-JobIds
+                $st.Proc    = [System.Diagnostics.Process]::Start($psi)
+                $st.Started = Get-Date
+                $st.Cur     = $entry
+                $st.Grace   = 2
+                $st.Sumatra = $true
+                return
+            }
+        }
+
         $psi = New-Object System.Diagnostics.ProcessStartInfo $f
-        if (@($psi.Verbs) -notcontains 'print') { throw 'kein Programm mit Druckfunktion' }
-        $psi.Verb = 'print'
+        $verbs = @($psi.Verbs)
+        if ($st.Printer -eq (Get-DefaultPrinter) -and $verbs -contains 'print') {
+            $psi.Verb = 'print'
+        }
+        elseif ($verbs -contains 'printto') {
+            # "Drucken auf bestimmtem Drucker" des zugeordneten Programms
+            $psi.Verb = 'printto'
+            $psi.Arguments = "`"$($st.Printer)`""
+        }
+        elseif ($verbs -contains 'print') { throw 'Programm kann nur auf dem Standarddrucker drucken' }
+        else { throw 'kein Programm mit Druckfunktion' }
         $psi.UseShellExecute = $true
         $psi.WindowStyle = 'Hidden'
         $psi.WorkingDirectory = [IO.Path]::GetDirectoryName($f)
@@ -293,28 +590,48 @@ $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(300)
 $timer.Add_Tick({
     try {
+        $spooled = @($items | Where-Object { $_.State -eq 'spool' })
+        if ($st.Cur -or $spooled.Count -gt 0) { $st.Jobs = Get-Jobs } else { $st.Jobs = @() }
+        $jobNames = @($st.Jobs | ForEach-Object { $_.Name })
+
+        # 1) Auftraege, die die Druckwarteschlange verlassen haben, sind fertig.
+        foreach ($e in $spooled) {
+            if ($jobNames -notcontains $e.Job) { Complete-Entry $e }
+        }
+
+        # 2) Laufende Uebergabe: warten, bis der Auftrag in der Warteschlange erscheint.
         if ($st.Cur) {
             $elapsed = ((Get-Date) - $st.Started).TotalSeconds
-            $finished = $false
-            if ($st.Proc -and $st.Proc.HasExited -and $elapsed -ge 2) { $finished = $true }
-            elseif ($elapsed -ge $WaitSeconds) { $finished = $true }
-            else {
-                $new = @(Get-JobIds | Where-Object { $st.Known -notcontains $_ })
-                if ($new.Count -gt 0 -and $elapsed -ge 1) { $finished = $true }
-            }
-            if ($finished) {
-                Complete-Entry $st.Cur
+            $new = @($jobNames | Where-Object { $st.Known -notcontains $_ })
+            if ($new.Count -gt 0) {
+                $st.Cur.Job = $new[0]
+                Set-State $st.Cur 'spool' $null
                 $st.Cur = $null
                 $st.Proc = $null
-                Update-Header
+            }
+            elseif (($elapsed -ge $WaitSeconds) -or ($st.Proc -and $st.Proc.HasExited -and $elapsed -ge $st.Grace)) {
+                # Kein Auftrag gesehen (z.B. sehr kleines Dokument): als erledigt werten,
+                # ausser SumatraPDF hat einen Fehler gemeldet.
+                if ($st.Sumatra -and $st.Proc -and $st.Proc.HasExited -and $st.Proc.ExitCode -ne 0) {
+                    Set-State $st.Cur 'err' "SumatraPDF-Fehler (Code $($st.Proc.ExitCode))"
+                }
+                else { Complete-Entry $st.Cur }
+                $st.Cur = $null
+                $st.Proc = $null
             }
         }
         else {
             $next = $items | Where-Object { $_.State -eq 'wait' } | Select-Object -First 1
-            if ($next) {
-                Start-Next $next
-                Update-Header
-            }
+            if ($next -and -not $st.PrinterMissing) { Start-Next $next }
+        }
+
+        # Druckerstatus und PDF-Programm etwa alle 5 Sekunden pruefen
+        $st.Tick++
+        if ($st.Tick % 17 -eq 1) { Update-Printer; Update-PrinterWarning; Update-PdfInfo }
+
+        if ($st.Cur -or $items.Count -gt 0 -or $st.Dirty) {
+            $st.Dirty = ($st.Cur -or $items.Count -gt 0)
+            Update-Header
         }
     }
     catch {
@@ -336,11 +653,12 @@ $win.Add_DragEnter({
     $e.Handled = $true
 })
 
-$win.Add_DragLeave({ $box.BorderBrush = $brush.idle })
+$win.Add_DragLeave({ $box.BorderBrush = $brush.idle; $st.Tick = 0 })
 
 $win.Add_Drop({
     param($s, $e)
     $box.BorderBrush = $brush.idle
+    $st.Tick = 0
     if (-not $e.Data.GetDataPresent([Windows.DataFormats]::FileDrop)) { return }
 
     $files = foreach ($p in $e.Data.GetData([Windows.DataFormats]::FileDrop)) {
@@ -362,19 +680,35 @@ $btnClear.Add_Click({
     Update-Header
 })
 
-$win.Add_MouseLeftButtonDown({ try { $win.DragMove() } catch {} })
+$win.Add_MouseLeftButtonDown({ try { $win.DragMove(); Save-Config } catch {} })
 $btnClose.Add_Click({ $win.Close() })
-$win.Add_Closed({ $timer.Stop(); $hoverTimer.Stop() })
+$win.Add_Closed({
+    Save-Config
+    $timer.Stop()
+    $hoverTimer.Stop()
+    if ($tray) { $tray.Visible = $false; $tray.Dispose() }
+})
 
 # Startposition: unten rechts
 $area = [Windows.SystemParameters]::WorkArea
 $win.Left = $area.Right - $win.Width - 20
 $win.Top  = $area.Bottom - $win.Height - 20
+# Gespeicherte Position verwenden, wenn sie noch auf einem Bildschirm liegt
+if ($null -ne $cfg.Left -and $null -ne $cfg.Top) {
+    $vsL = [Windows.SystemParameters]::VirtualScreenLeft
+    $vsT = [Windows.SystemParameters]::VirtualScreenTop
+    $vsR = $vsL + [Windows.SystemParameters]::VirtualScreenWidth
+    $vsB = $vsT + [Windows.SystemParameters]::VirtualScreenHeight
+    if ($cfg.Left -ge ($vsL - 50) -and $cfg.Left -le ($vsR - 100) -and $cfg.Top -ge ($vsT - 20) -and $cfg.Top -le ($vsB - 100)) {
+        $win.Left = $cfg.Left
+        $win.Top  = $cfg.Top
+    }
+}
 
 # Autostart: Verknuepfung im Windows-Autostart-Ordner. Beim ersten Start wird
 # sie automatisch angelegt; per Knopf "autostart" laesst sie sich abschalten.
 $autoLnk    = Join-Path ([Environment]::GetFolderPath('Startup')) 'Druckzone.lnk'
-$autoCfgDir = Join-Path $env:APPDATA 'Druckzone'
+$autoCfgDir = $cfgDir
 $autoOff    = Join-Path $autoCfgDir 'autostart.aus'
 
 function Set-Autostart($on) {
@@ -387,6 +721,7 @@ function Set-Autostart($on) {
             $lnk.WorkingDirectory = [IO.Path]::GetDirectoryName($env:DRUCKZONE)
             $lnk.WindowStyle = 7
             $lnk.Description = 'Druckzone'
+            if (Test-Path -LiteralPath $icoPath) { $lnk.IconLocation = "$icoPath,0" }
             $lnk.Save()
             if (Test-Path -LiteralPath $autoOff) { Remove-Item -LiteralPath $autoOff -Force }
         }
@@ -399,13 +734,164 @@ function Set-Autostart($on) {
     if (Test-Path -LiteralPath $autoLnk) { $btnAuto.Content = 'autostart: an' } else { $btnAuto.Content = 'autostart: aus' }
 }
 
+# Eigenes Symbol (Drucker) fuer Taskleiste und Autostart-Verknuepfung.
+# Es wird zur Laufzeit gezeichnet, damit das Tool eine einzige Datei bleibt.
+$icoPath = Join-Path $autoCfgDir 'Druckzone.ico'
+
+function New-DzIcon {
+    $bg    = $conv.ConvertFromString('#0F1412')
+    $green = $conv.ConvertFromString('#3DDC84')
+    $paper = $conv.ConvertFromString('#E3EAE6')
+    $tray  = $conv.ConvertFromString('#9FB0A6')
+    $dv = New-Object Windows.Media.DrawingVisual
+    $dc = $dv.RenderOpen()
+    $dc.DrawRoundedRectangle($bg, $null, (New-Object Windows.Rect(0, 0, 256, 256)), 52, 52)
+    $dc.DrawRectangle($tray, $null, (New-Object Windows.Rect(78, 40, 100, 66)))                 # Papierzufuhr
+    $dc.DrawRoundedRectangle($green, $null, (New-Object Windows.Rect(34, 94, 188, 96)), 20, 20) # Gehaeuse
+    $dc.DrawRectangle($paper, $null, (New-Object Windows.Rect(70, 148, 116, 74)))               # Ausdruck
+    $dc.DrawRectangle($bg, $null, (New-Object Windows.Rect(88, 168, 80, 10)))                   # Textzeilen
+    $dc.DrawRectangle($bg, $null, (New-Object Windows.Rect(88, 190, 54, 10)))
+    $dc.DrawEllipse($bg, $null, (New-Object Windows.Point(194, 120)), 9, 9)                     # Statuslampe
+    $dc.Close()
+    $rtb = New-Object Windows.Media.Imaging.RenderTargetBitmap(256, 256, 96, 96, [Windows.Media.PixelFormats]::Pbgra32)
+    $rtb.Render($dv)
+    $rtb.Freeze()
+    return $rtb
+}
+
+function Save-DzIcon($bitmap, $path) {
+    $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+    $ms = New-Object IO.MemoryStream
+    $enc.Save($ms)
+    $png = $ms.ToArray()
+    $bw = New-Object IO.BinaryWriter ([IO.File]::Create($path))
+    try {
+        $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]1)             # ICO-Kopf, 1 Bild
+        $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([byte]0) # 256x256
+        $bw.Write([uint16]1); $bw.Write([uint16]32)
+        $bw.Write([uint32]$png.Length); $bw.Write([uint32]22)
+        $bw.Write($png, 0, $png.Length)
+    }
+    finally { $bw.Close() }
+}
+
+try {
+    [void][DZNative]::SetCurrentProcessExplicitAppUserModelID('Druckzone.App')
+    $dzIcon = New-DzIcon
+    $win.Icon = $dzIcon
+    if (-not (Test-Path -LiteralPath $autoCfgDir)) { [void](New-Item -ItemType Directory -Path $autoCfgDir -Force) }
+    Save-DzIcon $dzIcon $icoPath
+}
+catch { }
+
+# Symbol im Infobereich (neben der Uhr) statt in der Taskleiste. Windows erlaubt
+# dort, es zu den ausgeblendeten Symbolen zu ziehen.
+# Linksklick: Feld aus-/einblenden. Rechtsklick: Menue.
+function Switch-Field {
+    $hover.UserHidden = -not $hover.UserHidden
+    if ($hover.UserHidden) {
+        Set-Hidden $true
+        $hover.Mode = 'user'
+        if ($miToggle) { $miToggle.Text = 'Feld anzeigen' }
+    }
+    else {
+        Set-Hidden $false
+        $hover.Mode = 'out'
+        if ($miToggle) { $miToggle.Text = 'Feld ausblenden' }
+    }
+}
+
+$tray = $null
+$miToggle = $null
+try {
+    $trayPng = New-Object IO.MemoryStream
+    $trayEnc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $trayEnc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($dzIcon))
+    $trayEnc.Save($trayPng)
+    $trayPng.Position = 0
+    $trayBig   = New-Object System.Drawing.Bitmap $trayPng
+    $traySmall = New-Object System.Drawing.Bitmap($trayBig, 32, 32)
+
+    $tray = New-Object System.Windows.Forms.NotifyIcon
+    $tray.Icon = [System.Drawing.Icon]::FromHandle($traySmall.GetHicon())
+    $tray.Text = 'Druckzone'
+
+    $trayMenu = New-Object System.Windows.Forms.ContextMenu
+    $miToggle = $trayMenu.MenuItems.Add('Feld ausblenden')
+    $miToggle.Add_Click({ Switch-Field })
+    $miPrinter = $trayMenu.MenuItems.Add('Drucker dieses Feldes')
+    $trayMenu.Add_Popup({
+        try {
+            $miPrinter.MenuItems.Clear()
+            $it = $miPrinter.MenuItems.Add('Windows-Standarddrucker')
+            $it.Checked = (-not $cfg.Printer)
+            $it.Add_Click({ Set-ZonePrinter '' })
+            [void]$miPrinter.MenuItems.Add('-')
+            foreach ($n in @(Get-PrinterNames)) {
+                $it = $miPrinter.MenuItems.Add(($n -replace '&', '&&'))
+                $it.Checked = ($cfg.Printer -eq $n)
+                $it.Tag = $n
+                $it.Add_Click({ param($s, $e) Set-ZonePrinter $s.Tag })
+            }
+            $miRemove.Enabled = (@(Get-ZoneIds).Count -gt 1)
+        }
+        catch { }
+    })
+    [void]$miPrinter.MenuItems.Add('Windows-Standarddrucker')
+    [void]$trayMenu.MenuItems.Add('-')
+    $miAdd = $trayMenu.MenuItems.Add('Weiteres Feld hinzufuegen')
+    $miAdd.Add_Click({ Add-Zone })
+    $miRemove = $trayMenu.MenuItems.Add('Dieses Feld entfernen')
+    $miRemove.Add_Click({ Remove-Zone })
+    [void]$trayMenu.MenuItems.Add('-')
+    $miQuit = $trayMenu.MenuItems.Add('Dieses Feld beenden')
+    $miQuit.Add_Click({ $win.Close() })
+    $tray.ContextMenu = $trayMenu
+    $tray.Add_MouseClick({
+        param($s, $e)
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Switch-Field }
+    })
+    $tray.Visible = $true
+}
+catch { }
+
 if ($env:DRUCKZONE) { Set-Autostart (-not (Test-Path -LiteralPath $autoOff)) }
 $btnAuto.Add_Click({ Set-Autostart (-not (Test-Path -LiteralPath $autoLnk)) })
+$btnAdd.Add_Click({ Add-Zone })
+
+# Klick auf "DRUCKER: ..." oeffnet die Druckerauswahl dieses Feldes
+$btnPrinter.Add_Click({
+    try {
+        $cm = New-Object Windows.Controls.ContextMenu
+        $mi = New-Object Windows.Controls.MenuItem
+        $lbl = New-Object Windows.Controls.TextBlock
+        $lbl.Text = 'Windows-Standarddrucker'
+        $mi.Header = $lbl
+        $mi.IsChecked = (-not $cfg.Printer)
+        $mi.Add_Click({ Set-ZonePrinter '' })
+        [void]$cm.Items.Add($mi)
+        [void]$cm.Items.Add((New-Object Windows.Controls.Separator))
+        foreach ($n in @(Get-PrinterNames)) {
+            $mi = New-Object Windows.Controls.MenuItem
+            $lbl = New-Object Windows.Controls.TextBlock
+            $lbl.Text = $n
+            $mi.Header = $lbl
+            $mi.IsChecked = ($cfg.Printer -eq $n)
+            $mi.Tag = $n
+            $mi.Add_Click({ param($s, $e) Set-ZonePrinter $s.Tag })
+            [void]$cm.Items.Add($mi)
+        }
+        $cm.PlacementTarget = $btnPrinter
+        $cm.IsOpen = $true
+    }
+    catch { }
+})
 
 # Ausblenden, wenn die Maus ohne gedrueckte Taste ueber das Feld faehrt.
 # Sichtbar bleibt es, wenn beim Hineinfahren eine Maustaste gedrueckt ist
 # (Dateien werden gezogen) oder Strg gehalten wird.
-$hover = @{ Hwnd = [IntPtr]::Zero; Mode = 'out' }
+$hover = @{ Hwnd = [IntPtr]::Zero; Mode = 'out'; UserHidden = $false }
 
 function Set-Hidden($hidden) {
     if ($hidden) { $win.Opacity = 0 } else { $win.Opacity = 1 }
@@ -417,6 +903,7 @@ $hoverTimer.Interval = [TimeSpan]::FromMilliseconds(80)
 $hoverTimer.Add_Tick({
     try {
         if ($hover.Hwnd -eq [IntPtr]::Zero) { return }
+        if ($hover.UserHidden) { return }   # ueber das Symbol im Infobereich ausgeblendet
         $inside = [DZNative]::CursorInside($hover.Hwnd)
         if (-not $inside) {
             if ($hover.Mode -eq 'hide') { Set-Hidden $false }
@@ -442,6 +929,8 @@ $win.Add_Loaded({
     $hover.Hwnd = (New-Object Windows.Interop.WindowInteropHelper $win).Handle
     $hoverTimer.Start()
 })
+Update-Printer
+Save-Config
 Update-Header
 $timer.Start()
 $ErrorActionPreference = 'Continue'
