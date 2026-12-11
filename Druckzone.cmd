@@ -150,8 +150,10 @@ $ImageExt    = @('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff')
       </DockPanel>
 
       <StackPanel Grid.Row="1" Margin="0,8,0,0">
-        <Button Name="BtnPrinter" HorizontalAlignment="Left" Margin="-5,0,0,4" FontSize="12"
-                Foreground="#3DDC84" Content="DRUCKER: -" ToolTip="Klicken, um den Drucker dieses Feldes zu waehlen"/>
+        <Button Name="BtnPrinter" HorizontalAlignment="Left" Margin="-5,0,0,4" FontSize="12" MaxWidth="305"
+                Foreground="#3DDC84" ToolTip="Klicken, um den Drucker dieses Feldes zu waehlen">
+          <TextBlock Name="TxtPrinter" Text="DRUCKER: -" TextTrimming="CharacterEllipsis"/>
+        </Button>
         <TextBlock Name="TxtMain" Text="STATUS: BEREIT" Foreground="#E3EAE6" FontSize="14" FontWeight="Bold"/>
         <TextBlock Name="TxtSub" Text="" Foreground="#6F8478" FontSize="11" Margin="0,2,0,0"
                    TextTrimming="CharacterEllipsis"/>
@@ -206,6 +208,7 @@ $btnClear = $win.FindName('BtnClear')
 $btnAuto  = $win.FindName('BtnAuto')
 $btnAdd   = $win.FindName('BtnAdd')
 $btnPrinter = $win.FindName('BtnPrinter')
+$txtPrinter = $win.FindName('TxtPrinter')
 $txtTitle = $win.FindName('TxtTitle')
 if ($dzId -gt 1) { $txtTitle.Text = "DRUCKZONE $dzId" }
 
@@ -261,7 +264,7 @@ function Find-Sumatra {
 
 function Update-PdfInfo {
     if (Find-Sumatra) { $txtPdf.Text = 'PDF-Druck: SumatraPDF' }
-    else { $txtPdf.Text = 'PDF-Druck: Standardprogramm (SumatraPDF nicht gefunden)' }
+    else { $txtPdf.Text = 'PDF-Druck: Standardprogramm (kein SumatraPDF)' }
 }
 
 # Warnungen des Standarddruckers, soweit der Treiber sie an Windows meldet.
@@ -327,13 +330,14 @@ function Update-Printer {
     if ($cfg.Printer) {
         $st.Printer = $cfg.Printer
         if (@(Get-PrinterNames) -notcontains $cfg.Printer) { $st.PrinterMissing = $true }
-        $btnPrinter.Content = "DRUCKER: $($cfg.Printer)"
+        $txtPrinter.Text = "DRUCKER: $($cfg.Printer)"
     }
     else {
         $st.Printer = Get-DefaultPrinter
-        if ($st.Printer) { $btnPrinter.Content = "DRUCKER: $($st.Printer) (Standard)" }
-        else { $btnPrinter.Content = 'DRUCKER: keiner' }
+        if ($st.Printer) { $txtPrinter.Text = "DRUCKER: $($st.Printer) (Standard)" }
+        else { $txtPrinter.Text = 'DRUCKER: keiner' }
     }
+    $btnPrinter.ToolTip = "$($st.Printer)`nKlicken, um den Drucker dieses Feldes zu waehlen"
 }
 
 function Save-Config {
@@ -470,7 +474,10 @@ function Update-Header {
         $txtMain.Text = "STATUS: DRUCKE $([Math]::Min($done + 1, $total))/$total"
         $sub = "$waiting wartend, $($spooled.Count) am Drucker"
         if ($activeJob) {
-            if ($activeJob.TotalPages -gt 0) { $sub += " - Seite $($activeJob.PagesPrinted)/$($activeJob.TotalPages)" }
+            # Seitenstand nur zeigen, wenn die Angaben des Treibers plausibel sind
+            if ($activeJob.TotalPages -gt 0 -and $activeJob.PagesPrinted -le $activeJob.TotalPages) {
+                $sub += " - Seite $($activeJob.PagesPrinted)/$($activeJob.TotalPages)"
+            }
             $jobStatus = ([string]$activeJob.JobStatus).Trim()
             if ($jobStatus) { $sub += " - $jobStatus" }
         }

@@ -3,7 +3,9 @@
 🇩🇪 [Deutsch](#deutsch) · 🇬🇧 [English](#english)
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Druckzone" width="343">
+  <img src="docs/screenshot.png" alt="Druckzone – bereit / idle" width="330">
+  &nbsp;
+  <img src="docs/screenshot-drucken.png" alt="Druckzone – beim Drucken / printing" width="330">
 </p>
 
 ---
